@@ -379,9 +379,20 @@ String xmlParaGuardar = notaProcessada.toString();
 Use a nota que veio em `getLoteAssinado()`: o XML assinado não pode ser alterado depois da assinatura, senão a SEFAZ rejeita com "Assinatura difere do calculado". No modo assíncrono, o protocolo vem de `consultaLote` (`NFProtocolo` já pronto).
 
 ### Gerar o DANFE em PDF
-O DANFE (NF-e modelo 55, A4 retrato, leiaute da NT 2026.010) é gerado a partir do XML autorizado (`nfeProc`), sem acessar a SEFAZ. Se a nota não tiver o protocolo de autorização, o método lança `IllegalArgumentException`.
+O DANFE (NF-e modelo 55, A4 retrato ou paisagem, leiautes da NT 2026.010) é gerado a partir do XML autorizado (`nfeProc`), sem acessar a SEFAZ. Se a nota não tiver o protocolo de autorização, o método lança `IllegalArgumentException`.
 
-Fontes, negritos, alinhamentos e medidas seguem o modelo retrato da NT 2026.010. Quando a nota ocupa mais de uma folha, o topo de cada folha repete a identificação do emitente e da nota, e o quadro DANFE traz o número e o total de folhas ao lado da série (`SÉRIE 001   FOLHA 2/5`), como pede o MOC 7.0, Anexo II, itens 3.5 e 3.10.2.
+A orientação vem do `tpImp` do XML: `2` gera **paisagem**, e qualquer outro valor gera retrato. Para ignorar o `tpImp`, informe `DanfeOrientacao.PAISAGEM` ou `DanfeOrientacao.RETRATO`; o XML não é alterado:
+
+```java
+byte[] pdf = facade.geraDanfe(notaProcessada, logo, creditos, DanfeOrientacao.PAISAGEM);
+byte[] mesmo = new NFGeraDanfe(DanfeOrientacao.PAISAGEM).gerar(xmlParaGuardar, logo);
+```
+
+> **Atenção:** notas emitidas com `tpImp=2`, que antes saíam em retrato, agora saem em paisagem.
+
+Na paisagem, o canhoto fica em pé na lateral direita da primeira folha.
+
+Fontes, negritos, alinhamentos e medidas seguem os modelos vertical e horizontal da NT 2026.010. Quando a nota ocupa mais de uma folha, o topo de cada folha repete a identificação do emitente e da nota, e o quadro DANFE traz o número e o total de folhas ao lado da série (`SÉRIE 001   FOLHA 2/5`), como pede o MOC 7.0, Anexo II, itens 3.5 e 3.10.2.
 
 ```java
 byte[] pdf = facade.geraDanfe(xmlParaGuardar);
@@ -403,6 +414,22 @@ byte[] pdf = facade.geraDanfe(notaProcessada, logo, creditos);
 ```
 
 Notas emitidas em homologação saem com a marca d'água "SEM VALOR FISCAL". Se não precisar do `WSFacade`, use direto `new NFGeraDanfe().gerar(...)`, que não exige `NFeConfig` nem certificado.
+
+Além dos quadros usuais, o DANFE traz:
+
+- os quadros de **local de retirada** e de **local de entrega**, quando os grupos existem no XML;
+- em cada item, o **código do produto** antes da descrição (`COD - descrição`) e o **EAN** (`cEAN`) antes do NCM; EAN vazio ou `SEM GTIN` não é impresso.
+
+**NF-e cancelada.** O `nfeProc` de uma nota cancelada continua com a autorização, então informe também o XML do evento de cancelamento (`procEventoNFe`). O DANFE sai com a marca d'água "CANCELADA" em todas as folhas:
+
+```java
+byte[] pdf = facade.geraDanfeCancelada(xmlParaGuardar, xmlEventoCancelamento, logo, creditos);
+
+// forçando a orientação
+byte[] paisagem = facade.geraDanfeCancelada(xmlParaGuardar, xmlEventoCancelamento, logo, creditos, DanfeOrientacao.PAISAGEM);
+```
+
+O evento precisa ser um cancelamento (`tpEvento` 110111) homologado (`cStat` 135 ou 155) dessa mesma nota; caso contrário, o método lança `IllegalArgumentException`. `logo` e `creditos` podem ser `null`.
 
 ### Gerar o cupom DANFE NFC-e (modelo 65)
 O cupom da NFC-e (leiaute do Manual de Padrões do DANFE NFC-e e QR Code, versão 3.3) sai em papel térmico de **80 mm**, sem logotipo e em uma página só, com a altura do conteúdo. Se o cupom passar de 14400 pt (cerca de 5 m, o maior tamanho de página que os leitores de PDF aceitam), por exemplo com anexos muito longos, ele continua em novas páginas de 80 mm, sem partir uma linha ao meio, e a última página é cortada na altura do que foi impresso. As impressoras térmicas não imprimem rente à borda, então o texto respeita 1 mm de margem de cada lado (78 mm de área útil). O QR Code vem do `infNFeSupl` do XML:
@@ -430,9 +457,57 @@ List<DanfeNfceAnexo> anexos = Arrays.asList(
 byte[] pdf = facade.geraDanfeNfce(xmlParaGuardar, creditos, anexos);
 ```
 
+**Margens laterais.** Cada modelo de impressora térmica tem uma área não imprimível diferente, então dá para informar a margem esquerda e a direita, em milímetros, pelo `WSFacade`. As margens são os dois últimos parâmetros de `geraDanfeNfce`, depois de `creditos` e `anexos` (passe `null` nos que não for usar):
+
+```java
+// margem esquerda de 3 mm e direita de 2 mm, sem créditos nem anexos
+byte[] pdf = facade.geraDanfeNfce(xmlParaGuardar, null, null, 3f, 2f);
+
+// com créditos e anexos
+byte[] pdf = facade.geraDanfeNfce(xmlParaGuardar, creditos, anexos, 3f, 2f);
+
+// também aceita a NFNotaProcessada no lugar do XML
+byte[] pdf = facade.geraDanfeNfce(notaProcessada, creditos, anexos, 3f, 2f);
+```
+
+- Valores de 0 a 10 mm. Sem informar margem, o padrão é 1 mm de cada lado (78 mm de área útil).
+- Os parâmetros são `Float`: `null`, valor fora da faixa ou `NaN` usa o padrão de 1 mm. Assim você pode repassar direto uma margem opcional do seu cadastro, sem decidir o padrão antes: `facade.geraDanfeNfce(xml, creditos, anexos, cadastro.getMargemEsquerda(), cadastro.getMargemDireita())`.
+
+**Margens pelo `NFGeraDanfeNfce`.** Sem o `WSFacade` (sem `NFeConfig` nem certificado), as margens vão no construtor, e o `gerar` não muda. O objeto guarda as margens, então dá para criá-lo uma vez e reutilizá-lo:
+
+```java
+// margem esquerda de 3 mm e direita de 2 mm
+NFGeraDanfeNfce gerador = new NFGeraDanfeNfce(3f, 2f);
+
+byte[] pdf = gerador.gerar(xmlParaGuardar, creditos);                    // só o cupom
+byte[] pdf = gerador.gerar(xmlParaGuardar, creditos, anexos);            // com anexos
+byte[] pdf = gerador.gerar(notaProcessada, creditos, anexos);            // com a NFNotaProcessada
+
+// margem opcional (null usa o padrão de 1 mm)
+Float esquerda = cadastro.getMargemEsquerda();
+Float direita = cadastro.getMargemDireita();
+byte[] pdf = new NFGeraDanfeNfce(esquerda, direita).gerar(xmlParaGuardar, null);
+
+// sem informar margem: 1 mm de cada lado
+byte[] pdf = new NFGeraDanfeNfce().gerar(xmlParaGuardar, null);
+```
+
+As mesmas regras valem aqui: de 0 a 10 mm (`NFGeraDanfeNfce.MARGEM_LATERAL_MAXIMA_MM`), e `null`, valor fora da faixa ou `NaN` usa `NFGeraDanfeNfce.MARGEM_LATERAL_MM` (1 mm).
+
 A lib não confere o conteúdo dos anexos. Cada UF tem suas regras para o comprovante: no RS (IN RE 81/2022) e no CE (IN 87/2025), por exemplo, se o DANFE NFC-e for impresso, o comprovante sai no mesmo equipamento, então basta passar os anexos na mesma chamada; na BA o comprovante pode sair em outro equipamento, desde que traga o CNPJ do estabelecimento. Confirme a regra vigente na legislação da sua UF.
 
 Só aceita o modelo 65 e exige o protocolo de autorização. A exceção é a contingência off-line (`tpEmis=9`), em que o cupom sai da `NFe` ainda sem protocolo, com a mensagem "EMITIDA EM CONTINGÊNCIA". Em homologação, sai "EMITIDA EM AMBIENTE DE HOMOLOGAÇÃO – SEM VALOR FISCAL". Também dá para usar direto `new NFGeraDanfeNfce().gerar(...)`, sem `NFeConfig` nem certificado.
+
+**NFC-e cancelada.** Informe o `nfeProc` e o `procEventoNFe` do cancelamento (110111) ou do cancelamento por substituição (110112). O cupom sai com os avisos "NOTA CANCELADA PELO EMITENTE", "DOCUMENTO INVÁLIDO - SEM VALOR FISCAL" e "I N V Á L I D O":
+
+```java
+byte[] pdf = facade.geraDanfeNfceCancelada(xmlParaGuardar, xmlEventoCancelamento, creditos);
+
+// com margens laterais, em milímetros
+byte[] pdf2 = facade.geraDanfeNfceCancelada(xmlParaGuardar, xmlEventoCancelamento, creditos, 3f, 2f);
+```
+
+O evento precisa estar homologado (`cStat` 135 ou 155) e ser da mesma nota. O cupom cancelado exige o protocolo de autorização, mesmo em contingência, e não imprime anexos.
 
 ### Consultar uma nota pela chave de acesso
 ```java
@@ -577,8 +652,8 @@ Para validar um XML contra os schemas oficiais sem enviá-lo, use `DFXMLValidado
 - Validação do XML contra os schemas (XSD) oficiais antes do envio.
 - Assinatura digital automática com certificado A1, e métodos que aceitam XML já assinado para A3.
 - Geração automática do QR Code da NFC-e.
-- Geração do DANFE da NF-e em PDF, no leiaute da NT 2026.010, com logotipo, créditos opcionais e identificação e numeração em todas as folhas.
-- Geração do cupom DANFE da NFC-e em PDF (80 mm), com créditos e anexos opcionais, como o comprovante do TEF.
+- Geração do DANFE da NF-e em PDF, em retrato ou paisagem, nos leiautes da NT 2026.010, com logotipo, créditos opcionais, identificação e numeração em todas as folhas e marca d'água de cancelamento.
+- Geração do cupom DANFE da NFC-e em PDF (80 mm), com créditos e anexos opcionais, como o comprovante do TEF, e versão com avisos de cancelamento.
 - Geração da cadeia de certificados da SEFAZ.
 - Conversão entre objetos Java e XML nos dois sentidos.
 - Suporte a fuso horário configurável (`getTimeZone()`).
