@@ -10,8 +10,13 @@ import com.fincatto.documentofiscal.utils.DFPersister;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamConstants;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.XMLStreamReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.StringReader;
 import java.util.Collections;
 import java.util.List;
 
@@ -70,17 +75,17 @@ public class NFGeraDanfeNfce {
     /**
      * Cupom com margens laterais personalizadas, para compensar a area nao imprimivel de cada modelo de impressora termica.
      *
-     * @param margemEsquerdaMm margem da esquerda, em milimetros, de 0 a {@link #MARGEM_LATERAL_MAXIMA_MM}; fora da faixa (ou NaN) usa {@link #MARGEM_LATERAL_MM}
-     * @param margemDireitaMm margem da direita, em milimetros, de 0 a {@link #MARGEM_LATERAL_MAXIMA_MM}; fora da faixa (ou NaN) usa {@link #MARGEM_LATERAL_MM}
+     * @param margemEsquerdaMm margem da esquerda, em milimetros, de 0 a {@link #MARGEM_LATERAL_MAXIMA_MM}; nulo, fora da faixa ou NaN usa {@link #MARGEM_LATERAL_MM}
+     * @param margemDireitaMm margem da direita, em milimetros, de 0 a {@link #MARGEM_LATERAL_MAXIMA_MM}; nulo, fora da faixa ou NaN usa {@link #MARGEM_LATERAL_MM}
      */
-    public NFGeraDanfeNfce(final float margemEsquerdaMm, final float margemDireitaMm) {
+    public NFGeraDanfeNfce(final Float margemEsquerdaMm, final Float margemDireitaMm) {
         this.margemEsquerda = margemOuPadrao(margemEsquerdaMm) * DanfeCanvas.MM;
         this.margemDireita = margemOuPadrao(margemDireitaMm) * DanfeCanvas.MM;
     }
 
-    private static float margemOuPadrao(final float margemMm) {
+    private static float margemOuPadrao(final Float margemMm) {
         // comparacao negada: tambem cobre NaN
-        return margemMm >= 0f && margemMm <= MARGEM_LATERAL_MAXIMA_MM ? margemMm : MARGEM_LATERAL_MM;
+        return margemMm != null && margemMm >= 0f && margemMm <= MARGEM_LATERAL_MAXIMA_MM ? margemMm : MARGEM_LATERAL_MM;
     }
 
     /**
@@ -138,14 +143,42 @@ public class NFGeraDanfeNfce {
                 throw new IllegalArgumentException(MENSAGEM_ANEXO_NULO);
             }
         }
+        return paginas(nota, creditos, lista, false);
+    }
+
+    /**
+     * Mede o conteudo e desenha o cupom ja validado.
+     */
+    private byte[] paginas(final NFNotaProcessada nota, final DanfeCreditos creditos, final List<DanfeNfceAnexo> lista, final boolean cancelada) {
         // primeira passada so para medir: sem paginar, o conteudo desce alem do fim da pagina e a altura usada sai certa
-        final Pdf medida = renderizar(nota, ALTURA_MAXIMA, creditos, lista, false);
+        final Pdf medida = renderizar(nota, ALTURA_MAXIMA, creditos, lista, false, cancelada);
         final float alturaDoCupom = medida.alturaUsada + 2 * MARGEM_VERTICAL;
         if (alturaDoCupom <= ALTURA_MAXIMA) {
-            return renderizar(nota, alturaDoCupom, creditos, lista, false).bytes;
+            return renderizar(nota, alturaDoCupom, creditos, lista, false, cancelada).bytes;
         }
         // maior que o limite dos leitores de PDF: continua em novas paginas de 80 mm, com a altura maxima
-        return renderizar(nota, ALTURA_MAXIMA, creditos, lista, true).bytes;
+        return renderizar(nota, ALTURA_MAXIMA, creditos, lista, true, cancelada).bytes;
+    }
+
+    /**
+     * Gera o cupom de uma NFC-e cancelada em PDF, com os avisos de documento invalido e sem anexos.
+     *
+     * @param xmlNfe XML do nfeProc (NFC-e com o protocolo de autorizacao)
+     * @param xmlEventoCancelamento XML do procEventoNFe do cancelamento (110111) ou do cancelamento por substituicao (110112)
+     * @param creditos creditos (textos do rodape); se nulo, o cupom sai sem rodape personalizado
+     * @return bytes do PDF
+     * @throws IllegalArgumentException se o XML da NFC-e for invalido ou sem protocolo, ou o evento nao comprovar o cancelamento dela
+     */
+    public byte[] gerarCancelada(final String xmlNfe, final String xmlEventoCancelamento, final DanfeCreditos creditos) {
+        final NFNotaProcessada nota = ler(xmlNfe);
+        validar(nota);
+        // em contingencia o cupom comum dispensa o protocolo, mas so uma nota autorizada pode ter sido cancelada
+        if (nota.getProtocolo() == null) {
+            throw new IllegalArgumentException(MENSAGEM_SEM_PROTOCOLO);
+        }
+        DanfeCancelamento.validar(xmlEventoCancelamento, nota.getNota().getInfo().getChaveAcesso(),
+                DanfeCancelamento.CANCELAMENTO, DanfeCancelamento.CANCELAMENTO_POR_SUBSTITUICAO);
+        return paginas(nota, creditos, Collections.<DanfeNfceAnexo>emptyList(), true);
     }
 
     /**
@@ -185,16 +218,17 @@ public class NFGeraDanfeNfce {
      * @param creditos rodape personalizado, ou null
      * @param anexos anexos impressos depois do cupom, sem nulos
      * @param paginar true para abrir novas paginas quando o conteudo passar do fim; false para manter tudo numa pagina so
+     * @param cancelada true para imprimir os avisos de cancelamento
      * @return PDF e a altura que o conteudo ocupou, sem as margens
      */
     private Pdf renderizar(final NFNotaProcessada nota, final float alturaPagina, final DanfeCreditos creditos, final List<DanfeNfceAnexo> anexos,
-                           final boolean paginar) {
+                           final boolean paginar, final boolean cancelada) {
         try (final PDDocument documento = new PDDocument(); final ByteArrayOutputStream saida = new ByteArrayOutputStream()) {
             final DanfeCanvas canvas = new DanfeCanvas(documento, new PDRectangle(LARGURA_PAGINA, alturaPagina), MARGEM_VERTICAL, this.margemEsquerda, this.margemDireita);
             if (!paginar) {
                 canvas.semPaginacao();
             }
-            DanfeNfceCorpo.desenhar(canvas, nota, creditos, anexos);
+            DanfeNfceCorpo.desenhar(canvas, nota, creditos, anexos, cancelada);
             if (paginar) {
                 canvas.encolherUltimaPagina();
             }
@@ -236,7 +270,7 @@ public class NFGeraDanfeNfce {
             throw new IllegalArgumentException(MENSAGEM_XML_NAO_INFORMADO);
         }
         try {
-            if (xmlNfe.contains("<nfeProc")) {
+            if (raizEhNfeProc(xmlNfe)) {
                 return new DFPersister().read(NFNotaProcessada.class, xmlNfe);
             }
             final NFNotaProcessada processada = new NFNotaProcessada();
@@ -244,6 +278,18 @@ public class NFGeraDanfeNfce {
             return processada;
         } catch (final Exception e) {
             throw new IllegalArgumentException(MENSAGEM_XML_INVALIDO, e);
+        }
+    }
+
+    /** Diz se o elemento raiz do XML e o nfeProc, com ou sem prefixo de namespace (ex.: {@code <nfe:nfeProc>}). */
+    private static boolean raizEhNfeProc(final String xml) throws XMLStreamException {
+        final XMLInputFactory fabrica = XMLInputFactory.newInstance();
+        fabrica.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        final XMLStreamReader leitor = fabrica.createXMLStreamReader(new StringReader(xml));
+        try {
+            return leitor.nextTag() == XMLStreamConstants.START_ELEMENT && "nfeProc".equals(leitor.getLocalName());
+        } finally {
+            leitor.close();
         }
     }
 }
