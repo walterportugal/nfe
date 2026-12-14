@@ -480,9 +480,12 @@ public class NFNotaInfoItemImpostoIBSCBSTIBS extends DFBase {
     /**
      * NT 2025.002-RTC V.14
      * Percentual de devolução do IBS
+     * Opcional no leiaute (0-1) e no XSD (minOccurs="0"); a exigência na CBS do modelo 55
+     * é regra de validação da SEFAZ (UB62a-10). Obrigatório aqui, impede a leitura de XML
+     * autorizado antes da criação do campo.
      */
-    @Element(required = true)
-    private String pDevTrib;
+    @Element(required = false)
+    private String pDevTrib; // UB24a // UB43a // UB62a
 
     @Element(required = true)
     private String vDevTrib; // UB25 // UB44
